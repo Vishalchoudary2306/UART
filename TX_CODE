@@ -1,0 +1,217 @@
+module serializer # (parameter DATAWIDTH = 8) (
+    input clk,rst, busy, dataValid, serializerEN,
+    input [DATAWIDTH-1:0] dataIN,
+    output reg dataOut,
+    output serializerDN
+);
+
+reg [DATAWIDTH-1:0] memory;
+reg [3:0] ptr;
+
+always @(posedge clk or negedge rst) begin
+    if(!rst) begin
+        ptr <= 0;
+        dataOut <= 0;
+        memory <= 0;
+    end else begin
+        if (dataValid && !busy) begin
+            memory <= dataIN;
+            ptr <= 0;
+        end
+        if (serializerEN) begin
+            dataOut <= memory[ptr];
+            ptr <= ptr + 1;
+        end
+        else dataOut <= 0;
+    end
+end
+
+assign serializerDN = (ptr == DATAWIDTH);
+
+endmodule
+//////////////////////////////////////////////////////////////////////////////////////////////////////
+module parity_checker #(parameter data_width=8)(
+    input clk,rst, busy, data_valid, parity_type, parityEN,
+    input [data_width-1:0] data_in,
+    output reg parity_bit
+);
+
+reg [data_width-1:0] mem;
+
+always @(posedge clk or negedge rst) begin
+    if(!rst) begin
+        mem <= 0;
+    end else if (data_valid && !busy) begin
+        mem <= data_in;
+    end
+end
+
+always @(posedge clk or negedge rst) begin
+    if(!rst) begin
+        parity_bit <= 1'b0;
+    end else begin
+        if (parityEN) begin
+            case (parity_type)
+                1'b0: parity_bit <= ^mem;    //even parity
+                1'b1: parity_bit <= ~^mem;   //odd parity
+                default: parity_bit <= 1'b0; // to avoid latches
+            endcase
+        end
+    end
+end
+
+endmodule
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+module mux (
+    input clk,rst, in0, in1, in2, in3,
+    input [1:0] selectOut,
+    output reg out
+);
+
+reg MuxOut;
+
+always @(*) begin
+    case (selectOut)
+        2'b00: MuxOut <= 1'b0;  //START BIT
+        2'b01: MuxOut <= in1;   //SERIAL DATA
+        2'b10: MuxOut <= in2;   // PARITY BIT
+        2'b11: MuxOut <= 1'b1;  //STOP BIT
+    endcase
+end
+
+always @(posedge clk) begin
+    if(!rst) out <= 1'b0;
+    else out <= MuxOut;
+end
+
+endmodule
+//////////////////////////////////////////////////////////////////////////////////////////////
+module tx_fsm (
+    input clk, rst, dataValid, parityEN, serializerDN,
+    output reg serializerEN, busy,
+    output reg [1:0] selectOut
+);
+
+// State encoding
+typedef enum reg [2:0] {
+    IDLE   = 3'b000,
+    START  = 3'b001,
+    DATA   = 3'b010,
+    PARITY = 3'b011,
+    STOP   = 3'b100
+} state_t;
+
+state_t current_state, next_state;
+
+// State transition
+always @(posedge clk or negedge rst) begin
+    if (!rst)
+        current_state <= IDLE;
+    else
+        current_state <= next_state;
+end
+
+// Next state logic
+always @(*) begin
+    case (current_state)
+        IDLE:   next_state = dataValid ? START : IDLE;
+        START:  next_state = DATA;
+        DATA:   next_state = serializerDN ? (parityEN ? PARITY : STOP) : DATA;
+        PARITY: next_state = STOP;
+        STOP:   next_state = IDLE;
+        default: next_state = IDLE;
+    endcase
+end
+
+// Output logic
+always @(*) begin
+    case (current_state)
+        IDLE: begin
+            serializerEN = 0;
+            busy = 0;
+            selectOut = 2'b11;
+        end
+        START: begin
+            serializerEN = 1;
+            busy = 1;
+            selectOut = 2'b00;
+        end
+        DATA: begin
+            serializerEN = 1;
+            busy = 1;
+            selectOut = 2'b01;
+        end
+        PARITY: begin
+            serializerEN = 0;
+            busy = 1;
+            selectOut = 2'b10;
+        end
+        STOP: begin
+            serializerEN = 0;
+            busy = 1;
+            selectOut = 2'b11;
+        end
+        default: begin
+            serializerEN = 0;
+            busy = 0;
+            selectOut = 2'b11;
+        end
+    endcase
+end
+
+endmodule
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+module uart_tx_top #(parameter DATAWIDTH=8)(
+    input clk, rst, parityEN, parity_type, dataValid,
+    input [DATAWIDTH-1:0] dataIN,
+    output busy, ser_OUT
+);
+
+wire serializerEN, serializerDN, parity_bit, dataOut;
+wire [1:0] selectOut;
+
+tx_fsm FSM_U(
+    .clk(clk),
+    .rst(rst),
+    .dataValid(dataValid),
+    .parityEN(parityEN),
+    .serializerDN(serializerDN),
+    .serializerEN(serializerEN),
+    .selectOut(selectOut),
+    .busy(busy)
+);
+
+parity_checker #(.data_width(DATAWIDTH)) parityChecker(
+    .clk(clk),
+    .rst(rst),
+    .parityEN(parityEN),
+    .parity_type(parity_type),
+    .data_in(dataIN),
+    .busy(busy),
+    .data_valid(dataValid),
+    .parity_bit(parity_bit)
+);
+
+serializer #(.DATAWIDTH(DATAWIDTH)) Serializer_U (
+    .clk(clk),
+    .rst(rst),
+    .dataIN(dataIN),
+    .busy(busy),
+    .serializerEN(serializerEN),
+    .dataValid(dataValid),
+    .dataOut(dataOut),
+    .serializerDN(serializerDN)
+);
+
+mux MUX (
+    .clk(clk),
+    .rst(rst),
+    .in0(1'b0),
+    .in1(dataOut),
+    .in2(parity_bit),
+    .in3(1'b1),
+    .selectOut(selectOut),
+    .out(ser_OUT)
+);
+
+endmodule
