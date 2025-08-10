@@ -1,0 +1,40 @@
+module UART_TOP #(parameter width = 8) (
+    input tx_clk, rx_clk,
+    input rst_n,
+    input parityEN, parity_type,
+    input TX_DataValid,
+    input [5:0] prescale,
+    input [width-1:0] dataIN,
+    output tx_busy,
+    output [width-1:0] p_Data_out,
+    output RX_DataValid,
+    output FRAM_ERROR, parity_error
+);
+
+wire tx_ser_OUT;
+
+uart_tx_top #(.DATAWIDTH(width)) TRANSMITTER(
+    .clk(tx_clk),
+    .rst(rst_n),
+    .parityEN(parityEN),
+    .parity_type(parity_type),
+    .dataValid(TX_DataValid),
+    .dataIN(dataIN),
+    .busy(tx_busy),
+    .ser_OUT(tx_ser_OUT)
+);
+
+UART_RX_TOP #(.width(width)) RECEIVER(
+    .clk(rx_clk),
+    .rst_n(rst_n),
+    .RX_IN(tx_ser_OUT),
+    .parityEN(parityEN),
+    .parity_type(parity_type),
+    .Prescale(prescale),
+    .P_Data(p_Data_out),
+    .DataValid(RX_DataValid),
+    .parity_error(parity_error),
+    .FRAM_ERROR(FRAM_ERROR)
+);
+
+endmodule
