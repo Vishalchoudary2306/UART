@@ -1,0 +1,415 @@
+module DataSampling (
+    input clk,
+    input rst_n,
+    input S_DATA,
+    input [5:0] Prescale,
+    input [5:0] edge_count,
+    input DataSampleEN,
+    output reg sampled_bit
+);
+
+reg [2:0] Samples;
+wire [5:0] half_edges, half_edges_pl, half_edges_nl;
+
+assign half_edges = (Prescale >> 1) - 1;
+assign half_edges_pl = half_edges + 1;
+assign half_edges_nl = half_edges - 1;
+
+// Sampling logic
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        Samples <= 3'b000;
+    end else if (DataSampleEN) begin
+        case (edge_count)
+            half_edges_nl: Samples[0] <= S_DATA;
+            half_edges:    Samples[1] <= S_DATA;
+            half_edges_pl: Samples[2] <= S_DATA;
+        endcase
+    end else begin
+        Samples <= 3'b000;
+    end
+end
+
+// Majority voting for sampled bit
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        sampled_bit <= 1'b0;
+    end else if (DataSampleEN) begin
+        sampled_bit <= (Samples[0] + Samples[1] + Samples[2]) >= 2;
+    end else begin
+        sampled_bit <= 1'b0;
+    end
+end
+
+endmodule
+//////////////////////////////////////////////////////////////////////////////////////
+module uart_rx_fsm (
+    input clk, rst_n,
+    input S_DATA,
+    input [5:0] Prescale,
+    input parityEN,
+    input [3:0] bit_count,
+    input [5:0] edge_count,
+    input parity_error,
+    input stop_error,
+    input StartBit_error,
+    output reg StartCheckEN,
+    output reg EdgeCounterEN,
+    output reg DeserializerEN,
+    output reg ParityCheckEN,
+    output reg StopCheckEN,
+    output reg DataSampleEN,
+    output reg DataValid
+);
+
+// State encoding using Gray code
+localparam [2:0] IDLE = 3'b000, START = 3'b001, DATA = 3'b011, 
+                 PARITY = 3'b010, STOP = 3'b110, ERR_CHK = 3'b111;
+
+reg [2:0] current_state, next_state;
+wire [5:0] check_edge, error_check_edge;
+
+assign check_edge = Prescale - 1;
+assign error_check_edge = Prescale - 2;
+
+// State transition
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        current_state <= IDLE;
+    end else begin
+        current_state <= next_state;
+    end
+end
+
+// Next state logic
+always @(*) begin
+    next_state = current_state; // Default to current state
+    case (current_state)
+        IDLE: if (!S_DATA) next_state = START;
+        START: if (bit_count == 4'd0 && edge_count == check_edge) 
+                   next_state = StartBit_error ? IDLE : DATA;
+        DATA: if (bit_count == 4'd8 && edge_count == check_edge) 
+                  next_state = parityEN ? PARITY : STOP;
+        PARITY: if (bit_count == 4'd9 && edge_count == check_edge) 
+                    next_state = STOP;
+        STOP: if ((parityEN && bit_count == 4'd10 && edge_count == error_check_edge) ||
+                  (!parityEN && bit_count == 4'd9 && edge_count == error_check_edge)) 
+                  next_state = ERR_CHK;
+        ERR_CHK: next_state = (!S_DATA) ? START : IDLE;
+    endcase
+end
+
+// Output logic
+always @(*) begin
+    EdgeCounterEN = 1'b0;
+    DataSampleEN = 1'b0;
+    DeserializerEN = 1'b0;
+    ParityCheckEN = 1'b0;
+    StopCheckEN = 1'b0;
+    DataValid = 1'b0;
+    StartCheckEN = 1'b0;
+
+    case (current_state)
+        IDLE: if (!S_DATA) begin 
+            EdgeCounterEN = 1'b1; 
+            StartCheckEN = 1'b1; 
+            DataSampleEN = 1'b1; 
+        end
+        START: begin 
+            EdgeCounterEN = 1'b1; 
+            StartCheckEN = 1'b1; 
+            DataSampleEN = 1'b1; 
+        end
+        DATA: begin 
+            EdgeCounterEN = 1'b1; 
+            DeserializerEN = 1'b1; 
+            DataSampleEN = 1'b1; 
+        end
+        PARITY: begin 
+            EdgeCounterEN = 1'b1; 
+            ParityCheckEN = 1'b1; 
+            DataSampleEN = 1'b1; 
+        end
+        STOP: begin 
+            EdgeCounterEN = 1'b1; 
+            StopCheckEN = 1'b1; 
+            DataSampleEN = 1'b1; 
+        end
+        ERR_CHK: begin 
+            DataSampleEN = 1'b1; 
+            DataValid = !(parity_error | stop_error); 
+        end
+    endcase
+end
+
+endmodule
+///////////////////////////////////////////////////////////////////////////////////////////////
+module deserializer #(parameter DATAWIDTH = 8) (
+    input clk,
+    input rst_n,
+    input DeserializerEN,
+    input sampled_bit,
+    input [5:0] edge_count,
+    input [5:0] Prescale,
+    output reg [DATAWIDTH-1:0] P_Data
+);
+
+wire [5:0] check_edge;
+assign check_edge = Prescale - 1;
+
+reg [DATAWIDTH-1:0] shift_reg;
+reg [3:0] bit_counter;
+
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        shift_reg <= 0;
+        P_Data <= 0;
+        bit_counter <= 0;
+    end else if (DeserializerEN) begin
+        if (edge_count == check_edge) begin
+            shift_reg <= {sampled_bit, shift_reg[DATAWIDTH-1:1]};
+            bit_counter <= bit_counter + 1;
+            
+            if (bit_counter == DATAWIDTH - 1) begin
+                P_Data <= {sampled_bit, shift_reg[DATAWIDTH-1:1]};
+                bit_counter <= 0;
+            end
+        end
+    end else begin
+        bit_counter <= 0;
+    end
+end
+
+endmodule
+////////////////////////////////////////////////////////////////////////////
+module StartBit_checker (
+    input clk,
+    input rst_n,
+    input StartCheckEN,
+    input sampled_bit,
+    input [5:0] edge_count,
+    input [5:0] Prescale,
+    output reg StartBit_error
+);
+
+wire [5:0] check_edge;
+assign check_edge = Prescale - 1;
+
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        StartBit_error <= 1'b0;
+    end else if (StartCheckEN && edge_count == check_edge) begin
+        StartBit_error <= sampled_bit; // Start bit should be '0'
+    end else if (!StartCheckEN) begin
+        StartBit_error <= 1'b0;
+    end
+end
+
+endmodule
+////////////////////////////////////////////////////////////////////////////////////////////
+module StopBit_checker (
+    input clk,
+    input rst_n,
+    input StopCheckEN,
+    input sampled_bit,
+    input [5:0] edge_count,
+    input [5:0] Prescale,
+    output reg stop_error
+);
+
+wire [5:0] error_check_edge;
+assign error_check_edge = Prescale - 2;
+
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        stop_error <= 1'b0;
+    end else if (StopCheckEN && edge_count == error_check_edge) begin
+        stop_error <= ~sampled_bit; // Stop bit should be '1'
+    end else if (!StopCheckEN) begin
+        stop_error <= 1'b0;
+    end
+end
+
+endmodule
+///////////////////////////////////////////////////////////////////////////////////////////////////////
+module parity_checker_rx #(parameter DATAWIDTH = 8) (
+    input clk,
+    input rst_n,
+    input ParityCheckEN,
+    input sampled_bit,
+    input parity_type,
+    input [DATAWIDTH-1:0] received_data,
+    input [5:0] edge_count,
+    input [5:0] Prescale,
+    output reg parity_error
+);
+
+wire [5:0] check_edge;
+assign check_edge = Prescale - 1;
+
+reg expected_parity;
+
+always @(*) begin
+    case (parity_type)
+        1'b0: expected_parity = ^received_data;    // even parity
+        1'b1: expected_parity = ~^received_data;   // odd parity
+        default: expected_parity = 1'b0;
+    endcase
+end
+
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        parity_error <= 1'b0;
+    end else if (ParityCheckEN && edge_count == check_edge) begin
+        parity_error <= (sampled_bit != expected_parity);
+    end else if (!ParityCheckEN) begin
+        parity_error <= 1'b0;
+    end
+end
+
+endmodule
+////////////////////////////////////////////////////////////////////////////////////////////
+module EdgeCounter (
+    input clk,
+    input rst_n,
+    input EdgeCounterEN,
+    input [5:0] Prescale,
+    output reg [3:0] bit_count,
+    output reg [5:0] edge_count
+);
+
+wire [5:0] max_edge_count;
+assign max_edge_count = Prescale - 1;
+
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        edge_count <= 0;
+        bit_count <= 0;
+    end else if (EdgeCounterEN) begin
+        if (edge_count == max_edge_count) begin
+            edge_count <= 0;
+            bit_count <= bit_count + 1;
+        end else begin
+            edge_count <= edge_count + 1;
+        end
+    end else begin
+        edge_count <= 0;
+        bit_count <= 0;
+    end
+end
+
+endmodule
+////////////////////////////////////////////////////////////////////////
+module UART_RX_TOP #(parameter width = 8) (
+    input clk,
+    input rst_n,
+    input RX_IN,
+    input parityEN,
+    input parity_type,
+    input [5:0] Prescale,
+    output [width-1:0] P_Data,
+    output DataValid,
+    output parity_error,
+    output FRAM_ERROR
+);
+
+// Internal wires
+wire sampled_bit;
+wire StartCheckEN, EdgeCounterEN, DeserializerEN;
+wire ParityCheckEN, StopCheckEN, DataSampleEN;
+wire StartBit_error, stop_error;
+wire [3:0] bit_count;
+wire [5:0] edge_count;
+
+// Instantiate FSM
+uart_rx_fsm fsm_inst (
+    .clk(clk),
+    .rst_n(rst_n),
+    .S_DATA(RX_IN),
+    .Prescale(Prescale),
+    .parityEN(parityEN),
+    .bit_count(bit_count),
+    .edge_count(edge_count),
+    .parity_error(parity_error),
+    .stop_error(stop_error),
+    .StartBit_error(StartBit_error),
+    .StartCheckEN(StartCheckEN),
+    .EdgeCounterEN(EdgeCounterEN),
+    .DeserializerEN(DeserializerEN),
+    .ParityCheckEN(ParityCheckEN),
+    .StopCheckEN(StopCheckEN),
+    .DataSampleEN(DataSampleEN),
+    .DataValid(DataValid)
+);
+
+// Instantiate Edge Counter
+EdgeCounter edge_counter_inst (
+    .clk(clk),
+    .rst_n(rst_n),
+    .EdgeCounterEN(EdgeCounterEN),
+    .Prescale(Prescale),
+    .bit_count(bit_count),
+    .edge_count(edge_count)
+);
+
+// Instantiate Data Sampling (already provided)
+DataSampling data_sampler_inst (
+    .clk(clk),
+    .rst_n(rst_n),
+    .S_DATA(RX_IN),
+    .Prescale(Prescale),
+    .edge_count(edge_count),
+    .DataSampleEN(DataSampleEN),
+    .sampled_bit(sampled_bit)
+);
+
+// Instantiate Deserializer
+deserializer #(.DATAWIDTH(width)) deserializer_inst (
+    .clk(clk),
+    .rst_n(rst_n),
+    .DeserializerEN(DeserializerEN),
+    .sampled_bit(sampled_bit),
+    .edge_count(edge_count),
+    .Prescale(Prescale),
+    .P_Data(P_Data)
+);
+
+// Instantiate Start Bit Checker
+StartBit_checker start_checker_inst (
+    .clk(clk),
+    .rst_n(rst_n),
+    .StartCheckEN(StartCheckEN),
+    .sampled_bit(sampled_bit),
+    .edge_count(edge_count),
+    .Prescale(Prescale),
+    .StartBit_error(StartBit_error)
+);
+
+// Instantiate Stop Bit Checker
+StopBit_checker stop_checker_inst (
+    .clk(clk),
+    .rst_n(rst_n),
+    .StopCheckEN(StopCheckEN),
+    .sampled_bit(sampled_bit),
+    .edge_count(edge_count),
+    .Prescale(Prescale),
+    .stop_error(stop_error)
+);
+
+// Instantiate Parity Checker
+parity_checker_rx #(.DATAWIDTH(width)) parity_checker_inst (
+    .clk(clk),
+    .rst_n(rst_n),
+    .ParityCheckEN(ParityCheckEN),
+    .sampled_bit(sampled_bit),
+    .parity_type(parity_type),
+    .received_data(P_Data),
+    .edge_count(edge_count),
+    .Prescale(Prescale),
+    .parity_error(parity_error)
+);
+
+// Frame error is essentially stop bit error
+assign FRAM_ERROR = stop_error;
+
+endmodule
